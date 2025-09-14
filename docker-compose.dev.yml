@@ -1,0 +1,26 @@
+# Development override for docker-compose
+# Usage: docker-compose -f docker-compose.yml -f docker-compose.dev.yml up
+
+version: '3.8'
+
+services:
+  backend:
+    ports:
+      - "8000:8000"  # Expose backend directly for development
+    volumes:
+      - ./backend:/app  # Live code reloading
+    environment:
+      - CORS_ORIGINS=http://localhost,http://localhost:3000,http://nginx:80
+
+  frontend:
+    ports:
+      - "3000:3000"  # Expose frontend directly for development
+    volumes:
+      - ./frontend/orchestrator-ui/src:/app/src  # Live code reloading
+      - ./frontend/orchestrator-ui/public:/app/public
+    environment:
+      - REACT_APP_API_URL=http://localhost:8000  # Direct backend access in dev
+
+  nginx:
+    ports:
+      - "8080:80"  # Use different port to avoid conflicts

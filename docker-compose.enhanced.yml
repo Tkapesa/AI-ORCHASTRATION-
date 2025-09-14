@@ -1,0 +1,467 @@
+version: '3.8'
+
+# Enhanced AI Orchestrator with Full Service Stack
+# Includes: FastAPI + React + GPU Support + ActivePieces + Bolt.diy + Monitoring
+
+services:
+  # ================================
+  # CORE APPLICATION SERVICES
+  # ================================
+  
+  # FastAPI Backend Service
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: ai-orchestrator-backend
+    environment:
+      - PYTHONPATH=/app
+      - PYTHONUNBUFFERED=1
+      - CORS_ORIGINS=http://localhost,http://nginx:80,http://frontend:3000
+      - REDIS_URL=redis://redis:6379
+      - PROMETHEUS_METRICS_ENABLED=true
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - ./models:/app/models:rw
+      - ./cache:/app/cache:rw
+      - ./logs:/app/logs:rw
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: '1.0'
+        reservations:
+          memory: 512M
+          cpus: '0.25'
+
+  # React Frontend Service  
+  frontend:
+    build:
+      context: ./frontend/orchestrator-ui
+      dockerfile: Dockerfile
+    container_name: ai-orchestrator-frontend
+    environment:
+      - REACT_APP_API_URL=/api
+      - REACT_APP_ACTIVEPIECES_URL=http://activepieces:3000
+      - REACT_APP_BOLT_URL=http://bolt-diy:3001
+      - REACT_APP_GRAFANA_URL=http://grafana:3000
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - ai-orchestrator-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+
+  # Nginx Reverse Proxy
+  nginx:
+    build:
+      context: ./nginx
+      dockerfile: Dockerfile
+    container_name: ai-orchestrator-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - backend
+      - frontend
+      - activepieces
+      - bolt-diy
+      - grafana
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - ./nginx/logs:/var/log/nginx
+      - ./nginx/nginx-full.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  # ================================
+  # AI MODELS & GPU SERVICES
+  # ================================
+
+  # GPU-Enabled AI Models Service
+  ai-models:
+    build:
+      context: ./services/ai-models
+      dockerfile: Dockerfile
+    container_name: ai-orchestrator-models
+    runtime: nvidia
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - CUDA_VISIBLE_DEVICES=0
+      - TRANSFORMERS_CACHE=/app/cache/transformers
+      - TORCH_HOME=/app/cache/torch
+      - HF_HOME=/app/cache/huggingface
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - ./models:/app/models:rw
+      - ./cache:/app/cache:rw
+      - model_cache:/app/cache/models
+    ports:
+      - "8002:8000"  # AI inference API
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 120s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 8G
+          cpus: '4.0'
+        reservations:
+          memory: 2G
+          cpus: '1.0'
+
+  # ================================
+  # WORKFLOW AUTOMATION SERVICES
+  # ================================
+
+  # ActivePieces Workflow Engine
+  activepieces:
+    image: activepieces/activepieces:latest
+    container_name: ai-orchestrator-activepieces
+    environment:
+      - AP_ENGINE_EXECUTABLE_PATH=node
+      - AP_REDIS_URL=redis://redis:6379
+      - AP_POSTGRES_DATABASE=activepieces
+      - AP_POSTGRES_HOST=postgres
+      - AP_POSTGRES_PORT=5432
+      - AP_POSTGRES_USERNAME=activepieces
+      - AP_POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-secure_password}
+      - AP_FRONTEND_URL=http://localhost/activepieces
+      - AP_WEBHOOK_TIMEOUT_SECONDS=30
+    depends_on:
+      - redis
+      - postgres
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - activepieces_data:/opt/activepieces/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/v1/flags"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '1.0'
+
+  # Bolt.diy AI Coding Assistant
+  bolt-diy:
+    image: stackblitz/bolt:latest
+    container_name: ai-orchestrator-bolt
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - GOOGLE_GENERATIVE_AI_API_KEY=${GOOGLE_API_KEY}
+      - BOLT_BASE_URL=http://localhost/bolt
+      - VITE_LOG_LEVEL=info
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - bolt_projects:/app/projects
+      - bolt_cache:/app/.cache
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5173/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '1.0'
+
+  # ================================
+  # DATA & CACHING SERVICES
+  # ================================
+
+  # Redis Cache & Message Queue
+  redis:
+    image: redis:7-alpine
+    container_name: ai-orchestrator-redis
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-secure_redis_password}
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-secure_redis_password}
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "--no-auth-warning", "-a", "${REDIS_PASSWORD:-secure_redis_password}", "ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+
+  # PostgreSQL Database (for ActivePieces & optional app data)
+  postgres:
+    image: postgres:15-alpine
+    container_name: ai-orchestrator-postgres
+    environment:
+      - POSTGRES_DB=ai_orchestrator
+      - POSTGRES_USER=ai_orchestrator
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-secure_password}
+      - POSTGRES_MULTIPLE_DATABASES=activepieces
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-databases.sh:/docker-entrypoint-initdb.d/init-databases.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ai_orchestrator -d ai_orchestrator"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+
+  # ================================
+  # MONITORING & OBSERVABILITY
+  # ================================
+
+  # Prometheus Metrics Collection
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ai-orchestrator-prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=30d'
+      - '--web.enable-lifecycle'
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.5'
+
+  # Grafana Dashboards & Alerting
+  grafana:
+    image: grafana/grafana:latest
+    container_name: ai-orchestrator-grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_SERVER_ROOT_URL=http://localhost/grafana/
+      - GF_SERVER_SERVE_FROM_SUB_PATH=true
+    depends_on:
+      - prometheus
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3000/api/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+
+  # AlertManager for Notifications
+  alertmanager:
+    image: prom/alertmanager:latest
+    container_name: ai-orchestrator-alertmanager
+    command:
+      - '--config.file=/etc/alertmanager/config.yml'
+      - '--storage.path=/alertmanager'
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/config.yml:ro
+      - alertmanager_data:/alertmanager
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9093/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: '0.1'
+
+  # ================================
+  # UTILITY SERVICES
+  # ================================
+
+  # Log Aggregation (Optional - Lightweight)
+  loki:
+    image: grafana/loki:latest
+    container_name: ai-orchestrator-loki
+    command: -config.file=/etc/loki/local-config.yaml
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - loki_data:/loki
+      - ./monitoring/loki-config.yaml:/etc/loki/local-config.yaml:ro
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3100/ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: '0.25'
+
+# ================================
+# NETWORKS
+# ================================
+
+networks:
+  ai-orchestrator-network:
+    driver: bridge
+    name: ai-orchestrator-full
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+# ================================
+# VOLUMES
+# ================================
+
+volumes:
+  # Application Data
+  model_cache:
+    driver: local
+    name: ai-orchestrator-models
+  
+  # Workflow Data  
+  activepieces_data:
+    driver: local
+    name: ai-orchestrator-activepieces
+  
+  bolt_projects:
+    driver: local
+    name: ai-orchestrator-bolt-projects
+    
+  bolt_cache:
+    driver: local
+    name: ai-orchestrator-bolt-cache
+
+  # Database Data
+  redis_data:
+    driver: local
+    name: ai-orchestrator-redis
+    
+  postgres_data:
+    driver: local
+    name: ai-orchestrator-postgres
+
+  # Monitoring Data
+  prometheus_data:
+    driver: local
+    name: ai-orchestrator-prometheus
+    
+  grafana_data:
+    driver: local
+    name: ai-orchestrator-grafana
+    
+  alertmanager_data:
+    driver: local
+    name: ai-orchestrator-alertmanager
+    
+  loki_data:
+    driver: local
+    name: ai-orchestrator-loki
+
+# ================================
+# CONFIGURATION NOTES
+# ================================
+
+# GPU Requirements:
+# - NVIDIA Container Toolkit installed
+# - Docker version 19.03+ with GPU support
+# - NVIDIA drivers compatible with CUDA 11.8+
+
+# Environment Variables Required:
+# - OPENAI_API_KEY
+# - ANTHROPIC_API_KEY
+# - GOOGLE_API_KEY
+# - POSTGRES_PASSWORD
+# - REDIS_PASSWORD
+# - GRAFANA_PASSWORD
+
+# Ports Exposed:
+# - 80: Nginx reverse proxy (main entry point)
+# - 443: HTTPS (when SSL configured)
+
+# Internal Service Ports (via nginx):
+# - /api/* -> Backend (8000)
+# - /activepieces/* -> ActivePieces (3000)
+# - /bolt/* -> Bolt.diy (5173)
+# - /grafana/* -> Grafana (3000)
+# - /prometheus/* -> Prometheus (9090)
+
+# Resource Requirements:
+# - Minimum: 8GB RAM, 4 CPU cores
+# - Recommended: 16GB RAM, 8 CPU cores, GPU
+# - Storage: 50GB+ for models and data

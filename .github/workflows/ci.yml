@@ -1,0 +1,653 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  NODE_VERSION: '18'
+  PYTHON_VERSION: '3.10'
+
+jobs:
+  # Backend Testing and Linting
+  backend-tests:
+    name: Backend Tests & Linting
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python ${{ env.PYTHON_VERSION }}
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+
+    - name: Cache Python dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-
+
+    - name: Install Python dependencies
+      run: |
+        cd backend
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install flake8 pytest pytest-asyncio pytest-cov black isort
+
+    - name: Lint with flake8
+      run: |
+        cd backend
+        # Stop the build if there are Python syntax errors or undefined names
+        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+        # Exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
+        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+
+    - name: Check code formatting with Black
+      run: |
+        cd backend
+        black --check --diff .
+
+    - name: Check import sorting with isort
+      run: |
+        cd backend
+        isort --check-only --diff .
+
+    - name: Run backend tests
+      run: |
+        cd backend
+        # Create test environment variables
+        echo "GITHUB_TOKEN=test_token" > .env
+        echo "HUGGINGFACE_TOKEN=test_token" >> .env
+        echo "PYTHON_ENV=testing" >> .env
+        echo "LOG_LEVEL=INFO" >> .env
+        echo "ALLOWED_ORIGINS=http://localhost:3000" >> .env
+        
+        # Run tests with coverage
+        pytest --cov=. --cov-report=xml --cov-report=term-missing
+      env:
+        PYTHONPATH: ${{ github.workspace }}/backend
+
+    - name: Upload backend test coverage
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./backend/coverage.xml
+        flags: backend
+        name: backend-coverage
+
+  # Frontend Testing and Building
+  frontend-tests:
+    name: Frontend Tests & Build
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Node.js ${{ env.NODE_VERSION }}
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: 'npm'
+        cache-dependency-path: frontend/orchestrator-ui/package-lock.json
+
+    - name: Cache Node.js dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.npm
+        key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+        restore-keys: |
+          ${{ runner.os }}-node-
+
+    - name: Install frontend dependencies
+      run: |
+        cd frontend/orchestrator-ui
+        npm ci --legacy-peer-deps
+
+    - name: Lint frontend code
+      run: |
+        cd frontend/orchestrator-ui
+        npm run lint
+
+    - name: Run frontend tests
+      run: |
+        cd frontend/orchestrator-ui
+        # Create test environment file
+        echo "REACT_APP_API_URL=http://localhost:8000" > .env.test
+        echo "REACT_APP_DEBUG_MODE=false" >> .env.test
+        echo "REACT_APP_THEME=light" >> .env.test
+        
+        npm test -- --coverage --watchAll=false
+      env:
+        CI: true
+
+    - name: Build frontend for production
+      run: |
+        cd frontend/orchestrator-ui
+        # Create production environment file
+        echo "REACT_APP_API_URL=https://api.ai-orchestrator.com" > .env.production
+        echo "REACT_APP_DEBUG_MODE=false" >> .env.production
+        echo "REACT_APP_THEME=dark" >> .env.production
+        echo "GENERATE_SOURCEMAP=false" >> .env.production
+        
+        npm run build
+
+    - name: Upload frontend build artifacts
+      uses: actions/upload-artifact@v3
+      with:
+        name: frontend-build
+        path: frontend/orchestrator-ui/build/
+        retention-days: 7
+
+    - name: Upload frontend test coverage
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./frontend/orchestrator-ui/coverage/lcov.info
+        flags: frontend
+        name: frontend-coverage
+
+  # Integration Tests
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: [backend-tests, frontend-tests]
+    
+    services:
+      # Add any services needed for integration tests (Redis, PostgreSQL, etc.)
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python ${{ env.PYTHON_VERSION }}
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+
+    - name: Set up Node.js ${{ env.NODE_VERSION }}
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+
+    - name: Install dependencies
+      run: |
+        # Install backend dependencies
+        cd backend
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install pytest requests
+        
+        # Install frontend dependencies
+        cd ../frontend/orchestrator-ui
+        npm ci --legacy-peer-deps
+
+    - name: Start backend server
+      run: |
+        cd backend
+        # Create test environment
+        echo "GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN || 'test_token' }}" > .env
+        echo "HUGGINGFACE_TOKEN=${{ secrets.HUGGINGFACE_TOKEN || 'test_token' }}" >> .env
+        echo "PYTHON_ENV=testing" >> .env
+        echo "LOG_LEVEL=INFO" >> .env
+        echo "ALLOWED_ORIGINS=http://localhost:3000" >> .env
+        
+        # Start server in background
+        uvicorn main:app --host 0.0.0.0 --port 8000 &
+        echo $! > server.pid
+        
+        # Wait for server to start
+        sleep 10
+      env:
+        PYTHONPATH: ${{ github.workspace }}/backend
+
+    - name: Run integration tests
+      run: |
+        cd backend
+        
+        # Test health endpoint
+        curl -f http://localhost:8000/ || exit 1
+        
+        # Test API documentation
+        curl -f http://localhost:8000/docs || exit 1
+        
+        # Test chat endpoint
+        curl -X POST "http://localhost:8000/chat" \
+             -H "Content-Type: application/json" \
+             -d '{"message": "test integration"}' || exit 1
+
+    - name: Stop backend server
+      if: always()
+      run: |
+        cd backend
+        if [ -f server.pid ]; then
+          kill $(cat server.pid) || true
+          rm server.pid
+        fi
+
+  # Security Scanning
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@master
+      with:
+        scan-type: 'fs'
+        scan-ref: '.'
+        format: 'sarif'
+        output: 'trivy-results.sarif'
+
+    - name: Upload Trivy scan results to GitHub Security tab
+      uses: github/codeql-action/upload-sarif@v2
+      if: always()
+      with:
+        sarif_file: 'trivy-results.sarif'
+
+    - name: Python security scan with bandit
+      run: |
+        pip install bandit
+        bandit -r backend/ -f json -o bandit-report.json || true
+
+    - name: Upload security scan artifacts
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: security-reports
+        path: |
+          trivy-results.sarif
+          bandit-report.json
+
+  # Docker Build and Push
+  docker-build:
+    name: Docker Build & Push
+    runs-on: ubuntu-latest
+    needs: [backend-tests, frontend-tests, security-scan]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    
+    strategy:
+      matrix:
+        include:
+          - component: backend
+            dockerfile: ./backend/Dockerfile
+            context: ./backend
+            image: ai-orchestrator-backend
+          - component: frontend
+            dockerfile: ./frontend/Dockerfile
+            context: ./frontend
+            image: ai-orchestrator-frontend
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Login to Docker Hub
+      if: github.event_name != 'pull_request'
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+    - name: Login to GitHub Container Registry
+      if: github.event_name != 'pull_request'
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Extract metadata for ${{ matrix.component }}
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: |
+          ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}
+          ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+        tags: |
+          type=ref,event=branch
+          type=sha,prefix={{branch}}-
+          type=raw,value=latest,enable={{is_default_branch}}
+          type=raw,value={{date 'YYYY.MM.DD'}}-{{sha}}
+        labels: |
+          org.opencontainers.image.title=${{ matrix.image }}
+          org.opencontainers.image.description=AI Orchestrator ${{ matrix.component }} service
+          org.opencontainers.image.vendor=AI Orchestrator Team
+          org.opencontainers.image.version={{version}}
+          org.opencontainers.image.created={{date 'YYYY-MM-DDTHH:mm:ssZ'}}
+          org.opencontainers.image.revision={{sha}}
+          org.opencontainers.image.url=https://github.com/${{ github.repository }}
+
+    - name: Build and push ${{ matrix.component }} image
+      uses: docker/build-push-action@v5
+      with:
+        context: ${{ matrix.context }}
+        file: ${{ matrix.dockerfile }}
+        platforms: linux/amd64,linux/arm64
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha,scope=${{ matrix.component }}
+        cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+        build-args: |
+          BUILDKIT_INLINE_CACHE=1
+          BUILD_DATE={{date 'YYYY-MM-DDTHH:mm:ssZ'}}
+          VCS_REF={{sha}}
+          VERSION={{version}}
+
+  # Multi-platform Docker Compose Build
+  docker-compose-build:
+    name: Docker Compose Build & Push
+    runs-on: ubuntu-latest
+    needs: [docker-build]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Login to Docker Hub
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+    - name: Login to GitHub Container Registry
+      uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Build and push complete stack
+      run: |
+        # Update docker-compose.yml to use built images
+        export DOCKER_REPO="${{ secrets.DOCKERHUB_USERNAME }}"
+        export IMAGE_TAG="latest"
+        
+        # Build complete application stack
+        docker compose -f docker-compose.yml build --no-cache
+        
+        # Tag and push complete stack
+        docker tag ${DOCKER_REPO}/ai-orchestrator-backend:latest ghcr.io/${{ github.repository_owner }}/ai-orchestrator-backend:latest
+        docker tag ${DOCKER_REPO}/ai-orchestrator-frontend:latest ghcr.io/${{ github.repository_owner }}/ai-orchestrator-frontend:latest
+        
+        # Push to both registries
+        docker push ${DOCKER_REPO}/ai-orchestrator-backend:latest
+        docker push ${DOCKER_REPO}/ai-orchestrator-frontend:latest
+        docker push ghcr.io/${{ github.repository_owner }}/ai-orchestrator-backend:latest
+        docker push ghcr.io/${{ github.repository_owner }}/ai-orchestrator-frontend:latest
+
+    - name: Create and push manifest
+      run: |
+        # Create multi-architecture manifest for backend
+        docker manifest create ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-backend:latest \
+          ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-backend:latest
+        docker manifest push ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-backend:latest
+        
+        # Create multi-architecture manifest for frontend
+        docker manifest create ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-frontend:latest \
+          ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-frontend:latest
+        docker manifest push ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-frontend:latest
+
+    - name: Generate deployment artifacts
+      run: |
+        # Create deployment ready docker-compose file
+        cat > docker-compose.production.yml << EOF
+        version: '3.8'
+        services:
+          backend:
+            image: ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-backend:latest
+            environment:
+              - PYTHON_ENV=production
+              - LOG_LEVEL=WARNING
+            restart: unless-stopped
+            
+          frontend:
+            image: ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-frontend:latest
+            environment:
+              - REACT_APP_API_URL=\${BACKEND_URL:-http://localhost:8000}
+            restart: unless-stopped
+            
+          nginx:
+            image: nginx:alpine
+            ports:
+              - "80:80"
+              - "443:443"
+            restart: unless-stopped
+        EOF
+
+    - name: Upload deployment artifacts
+      uses: actions/upload-artifact@v3
+      with:
+        name: deployment-artifacts
+        path: |
+          docker-compose.production.yml
+          docker-compose.yml
+        retention-days: 30
+
+  # Deployment to Staging
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: [integration-tests, security-scan, docker-compose-build]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: staging
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Download deployment artifacts
+      uses: actions/download-artifact@v3
+      with:
+        name: deployment-artifacts
+
+    - name: Deploy to staging environment
+      run: |
+        echo "🚀 Deploying AI Orchestrator to staging environment..."
+        echo "Using Docker images:"
+        echo "- Backend: ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-backend:latest"
+        echo "- Frontend: ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-frontend:latest"
+        
+        # This is a placeholder for actual deployment commands
+        # Replace with your deployment platform commands:
+        
+        # For AWS ECS:
+        # aws ecs update-service --cluster staging --service ai-orchestrator-backend --force-new-deployment
+        # aws ecs update-service --cluster staging --service ai-orchestrator-frontend --force-new-deployment
+        
+        # For Kubernetes:
+        # kubectl set image deployment/backend backend=${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-backend:latest
+        # kubectl set image deployment/frontend frontend=${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-frontend:latest
+        
+        # For Docker Compose on remote server:
+        # scp docker-compose.production.yml user@staging-server:~/
+        # ssh user@staging-server "cd ~/ && docker-compose -f docker-compose.production.yml up -d"
+        
+        # For Heroku:
+        # heroku container:push backend --app ai-orchestrator-staging
+        # heroku container:release backend --app ai-orchestrator-staging
+        
+        echo "✅ Deployment commands would be executed here"
+        
+    - name: Wait for deployment to stabilize
+      run: |
+        echo "⏳ Waiting for services to stabilize..."
+        sleep 30
+
+    - name: Run staging smoke tests
+      run: |
+        echo "🧪 Running smoke tests on staging environment..."
+        
+        # Define staging URLs (replace with your actual staging URLs)
+        STAGING_BACKEND_URL="${{ secrets.STAGING_BACKEND_URL || 'https://staging-api.ai-orchestrator.com' }}"
+        STAGING_FRONTEND_URL="${{ secrets.STAGING_FRONTEND_URL || 'https://staging.ai-orchestrator.com' }}"
+        
+        # Test backend health
+        echo "Testing backend health endpoint..."
+        if curl -f "$STAGING_BACKEND_URL/health" > /dev/null 2>&1; then
+          echo "✅ Backend health check passed"
+        else
+          echo "❌ Backend health check failed"
+          exit 1
+        fi
+        
+        # Test frontend availability
+        echo "Testing frontend availability..."
+        if curl -f "$STAGING_FRONTEND_URL" > /dev/null 2>&1; then
+          echo "✅ Frontend availability check passed"
+        else
+          echo "❌ Frontend availability check failed"
+          exit 1
+        fi
+        
+        # Test API functionality
+        echo "Testing API functionality..."
+        if curl -X POST "$STAGING_BACKEND_URL/chat" \
+             -H "Content-Type: application/json" \
+             -d '{"message": "staging deployment test"}' > /dev/null 2>&1; then
+          echo "✅ API functionality test passed"
+        else
+          echo "❌ API functionality test failed"
+          exit 1
+        fi
+        
+        echo "🎉 All staging smoke tests passed!"
+
+    - name: Update deployment status
+      if: always()
+      run: |
+        if [ "${{ job.status }}" == "success" ]; then
+          echo "✅ Staging deployment successful!"
+          echo "Backend: ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-backend:latest"
+          echo "Frontend: ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-frontend:latest"
+          echo "Deployed at: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+        else
+          echo "❌ Staging deployment failed!"
+          echo "Please check the logs and retry the deployment."
+        fi
+
+    - name: Notify deployment status
+      if: always()
+      run: |
+        # Add your notification logic here
+        # Examples:
+        # - Send Slack notification
+        # - Send Discord webhook
+        # - Update deployment dashboard
+        # - Send email notification
+        
+        DEPLOY_STATUS="${{ job.status }}"
+        DEPLOY_TIME="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+        
+        echo "Deployment Status: $DEPLOY_STATUS"
+        echo "Deployment Time: $DEPLOY_TIME"
+        echo "Images Deployed:"
+        echo "- Backend: ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-backend:latest"
+        echo "- Frontend: ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-frontend:latest"
+        
+        # Placeholder for actual notification commands
+        # curl -X POST "${{ secrets.SLACK_WEBHOOK_URL }}" -d "{'text': 'Deployment $DEPLOY_STATUS'}"
+
+  # Production Deployment (manual trigger)
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [deploy-staging]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Download deployment artifacts
+      uses: actions/download-artifact@v3
+      with:
+        name: deployment-artifacts
+
+    - name: Deploy to production environment
+      run: |
+        echo "🚀 Deploying AI Orchestrator to production environment..."
+        echo "Using Docker images:"
+        echo "- Backend: ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-backend:latest"
+        echo "- Frontend: ${{ secrets.DOCKERHUB_USERNAME }}/ai-orchestrator-frontend:latest"
+        
+        # Production deployment commands would go here
+        # These should be more robust and include:
+        # - Blue-green deployment
+        # - Database migrations
+        # - Health checks
+        # - Rollback capability
+        
+        echo "✅ Production deployment commands would be executed here"
+
+    - name: Run production smoke tests
+      run: |
+        echo "🧪 Running production smoke tests..."
+        
+        # Production URLs
+        PROD_BACKEND_URL="${{ secrets.PRODUCTION_BACKEND_URL || 'https://api.ai-orchestrator.com' }}"
+        PROD_FRONTEND_URL="${{ secrets.PRODUCTION_FRONTEND_URL || 'https://ai-orchestrator.com' }}"
+        
+        # Test production deployment
+        curl -f "$PROD_BACKEND_URL/health" || exit 1
+        curl -f "$PROD_FRONTEND_URL" || exit 1
+        
+        echo "🎉 Production deployment successful!"
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Deploy to staging
+      run: |
+        echo "🚀 Deploying to staging environment..."
+        echo "This is a placeholder for actual deployment steps"
+        # Add your deployment commands here
+        # Examples:
+        # - Deploy to AWS ECS
+        # - Deploy to Kubernetes
+        # - Deploy to Heroku
+        # - Deploy to Digital Ocean
+        
+    - name: Run smoke tests
+      run: |
+        echo "🧪 Running smoke tests on staging..."
+        # Add smoke tests for deployed application
+        # curl -f https://staging.ai-orchestrator.com/health || exit 1
+
+    - name: Notify deployment success
+      if: success()
+      run: |
+        echo "✅ Deployment to staging successful!"
+        # Add notification logic (Slack, Discord, etc.)
+
+    - name: Notify deployment failure
+      if: failure()
+      run: |
+        echo "❌ Deployment to staging failed!"
+        # Add failure notification logic

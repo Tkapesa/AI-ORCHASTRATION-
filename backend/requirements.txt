@@ -2,3 +2,13 @@ fastapi
 uvicorn
 PyGithub
 huggingface_hub
+openai
+anthropic
+tiktoken
+requests
+pydantic
+python-dotenv
+aiohttp
+psutil
+GPUtil
+websockets

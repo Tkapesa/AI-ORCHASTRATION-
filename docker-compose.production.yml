@@ -1,0 +1,161 @@
+version: '3.8'
+
+# Production Docker Compose Configuration
+# This file uses pre-built images from Docker Hub/GHCR for deployment
+
+services:
+  # Backend API Service
+  backend:
+    image: ${DOCKERHUB_USERNAME:-tkapesa}/ai-orchestrator-backend:${IMAGE_TAG:-latest}
+    container_name: ai-orchestrator-backend
+    restart: unless-stopped
+    environment:
+      # Production Environment
+      - PYTHON_ENV=production
+      - LOG_LEVEL=WARNING
+      - LOG_FORMAT=%(asctime)s - %(name)s - %(levelname)s - %(message)s
+      
+      # API Configuration
+      - API_VERSION=v1
+      - MAX_REQUEST_SIZE=10485760
+      - REQUEST_TIMEOUT=30
+      
+      # CORS Configuration
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-https://ai-orchestrator.com,https://www.ai-orchestrator.com}
+      - ALLOW_CREDENTIALS=true
+      
+      # API Tokens (set via .env file or environment)
+      - GITHUB_TOKEN=${GITHUB_TOKEN}
+      - HUGGINGFACE_TOKEN=${HUGGINGFACE_TOKEN}
+      
+      # Security
+      - JWT_SECRET=${JWT_SECRET:-change-this-in-production}
+      - SESSION_TIMEOUT=3600
+      - SECURE_COOKIES=true
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    networks:
+      - ai-orchestrator-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Frontend UI Service
+  frontend:
+    image: ${DOCKERHUB_USERNAME:-tkapesa}/ai-orchestrator-frontend:${IMAGE_TAG:-latest}
+    container_name: ai-orchestrator-frontend
+    restart: unless-stopped
+    environment:
+      # Backend API Configuration
+      - REACT_APP_API_URL=${BACKEND_URL:-http://backend:8000}
+      - VITE_BACKEND_API_URL=${BACKEND_URL:-http://backend:8000}
+      
+      # Application Configuration
+      - REACT_APP_DEBUG_MODE=false
+      - REACT_APP_THEME=${APP_THEME:-dark}
+      - GENERATE_SOURCEMAP=false
+      
+      # Feature Flags
+      - REACT_APP_ENABLE_GITHUB_INTEGRATION=true
+      - REACT_APP_ENABLE_HUGGINGFACE_INTEGRATION=true
+      - REACT_APP_ENABLE_WORKFLOW_BUILDER=true
+      - REACT_APP_ENABLE_ANALYTICS=${ENABLE_ANALYTICS:-false}
+      
+      # API Configuration
+      - REACT_APP_API_TIMEOUT=30000
+      - REACT_APP_API_RETRIES=3
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    networks:
+      - ai-orchestrator-network
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Nginx Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: ai-orchestrator-nginx
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./nginx/nginx.prod.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+      - ./nginx/logs:/var/log/nginx
+    networks:
+      - ai-orchestrator-network
+    depends_on:
+      - backend
+      - frontend
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Redis Cache (Optional - for future caching needs)
+  redis:
+    image: redis:7-alpine
+    container_name: ai-orchestrator-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-secure-redis-password}
+    volumes:
+      - redis-data:/data
+    networks:
+      - ai-orchestrator-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+# Networks
+networks:
+  ai-orchestrator-network:
+    driver: bridge
+    name: ai-orchestrator-prod
+
+# Volumes
+volumes:
+  redis-data:
+    driver: local
+    name: ai-orchestrator-redis-data
+
+# Production deployment notes:
+# 1. Set environment variables in .env.production file
+# 2. Configure SSL certificates in nginx/ssl/
+# 3. Update nginx/nginx.prod.conf with your domain
+# 4. Set strong passwords for Redis and JWT
+# 5. Configure monitoring and logging
+# 6. Set up backup strategies for persistent data

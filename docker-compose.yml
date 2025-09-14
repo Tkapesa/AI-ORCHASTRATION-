@@ -1,0 +1,309 @@
+version: '3.8'
+
+services:
+  # FastAPI Backend Service
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: ai-orchestrator-backend
+    environment:
+      - PYTHONPATH=/app
+      - PYTHONUNBUFFERED=1
+      - CORS_ORIGINS=http://localhost,http://nginx:80
+      - STABLE_DIFFUSION_URL=http://stable-diffusion:8081
+      - ANIMATEDIFF_URL=http://animatediff:8082
+      - STORY_AI_URL=http://story-ai:8083
+      - CHARACTER_CHAT_URL=http://character-chat:8084
+      - VOICE_AI_URL=http://voice-ai:8087
+      - AI_COLLAB_URL=http://ai-collab:8088
+    networks:
+      - ai-orchestrator-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    volumes:
+      - shared_storage:/app/shared
+      - model_cache:/app/models
+
+  # React Frontend Service  
+  frontend:
+    build:
+      context: ./frontend/orchestrator-ui
+      dockerfile: Dockerfile
+    container_name: ai-orchestrator-frontend
+    environment:
+      - REACT_APP_API_URL=/api
+      - REACT_APP_STABLE_DIFFUSION_URL=/api/stable-diffusion
+      - REACT_APP_ANIMATEDIFF_URL=/api/animatediff
+      - REACT_APP_STORY_AI_URL=/api/story-ai
+      - REACT_APP_CHARACTER_CHAT_URL=/api/character-chat
+      - REACT_APP_VOICE_AI_URL=/api/voice-ai
+      - REACT_APP_AI_COLLAB_URL=/api/ai-collab
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - ai-orchestrator-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:3000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+
+  # Stable Diffusion Service
+  stable-diffusion:
+    build:
+      context: ../services/stable-diffusion
+      dockerfile: Dockerfile
+    container_name: ai-stable-diffusion
+    environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:256
+      - STABLE_DIFFUSION_MODEL=runwayml/stable-diffusion-v1-5
+      - USE_XFORMERS=true
+      - PRECISION=fp16
+      - ENABLE_8BIT=true
+    ports:
+      - "8081:8081"
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - model_cache:/app/models
+      - shared_storage:/app/output
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/health"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 120s
+    restart: unless-stopped
+
+  # AnimateDiff Service
+  animatediff:
+    build:
+      context: ../services/animatediff
+      dockerfile: Dockerfile
+    container_name: ai-animatediff
+    environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:256
+      - ANIMATEDIFF_MODEL=SG161222/Realistic_Vision_V4.0
+      - USE_XFORMERS=true
+      - PRECISION=fp16
+      - ENABLE_8BIT=true
+      - MAX_FRAMES=16
+    ports:
+      - "8082:8082"
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - model_cache:/app/models
+      - shared_storage:/app/output
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8082/health"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 120s
+    restart: unless-stopped
+
+  # Story AI Service
+  story-ai:
+    build:
+      context: ../services/story-ai
+      dockerfile: Dockerfile
+    container_name: ai-story-ai
+    environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - TRANSFORMERS_CACHE=/app/models
+      - STORY_MODEL=microsoft/DialoGPT-large
+      - USE_8BIT_QUANTIZATION=true
+      - MAX_LENGTH=512
+      - TEMPERATURE=0.8
+    ports:
+      - "8083:8083"
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - model_cache:/app/models
+      - shared_storage:/app/stories
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8083/health"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 90s
+    restart: unless-stopped
+
+  # Character Chat Service
+  character-chat:
+    build:
+      context: ../services/character-chat
+      dockerfile: Dockerfile
+    container_name: ai-character-chat
+    environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - TRANSFORMERS_CACHE=/app/models
+      - CHAT_MODEL=microsoft/DialoGPT-medium
+      - USE_8BIT_QUANTIZATION=true
+      - MAX_CONVERSATION_LENGTH=10
+      - RESPONSE_TEMPERATURE=0.7
+    ports:
+      - "8084:8084"
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - model_cache:/app/models
+      - shared_storage:/app/chats
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8084/health"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 90s
+    restart: unless-stopped
+
+  # Voice AI Service (Coqui TTS)
+  voice-ai:
+    build:
+      context: ../services/voice-ai
+      dockerfile: Dockerfile
+    container_name: ai-voice-ai
+    environment:
+      - CUDA_VISIBLE_DEVICES=0
+      - COQUI_TTS_CACHE_DIR=/app/models
+      - TTS_MODEL=tts_models/en/ljspeech/tacotron2-DDC
+      - WHISPER_MODEL=base
+      - USE_GPU=true
+      - PRECISION=fp16
+    ports:
+      - "8087:8087"
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - model_cache:/app/models
+      - shared_storage:/app/audio
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8087/health"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 120s
+    restart: unless-stopped
+
+  # AI Collaboration Service
+  ai-collab:
+    build:
+      context: ../services/ai-collab
+      dockerfile: Dockerfile
+    container_name: ai-collaboration
+    environment:
+      - AI_COLLAB_CPU_CORES=4
+      - AI_COLLAB_MEMORY_LIMIT=4GB
+      - AI_COLLAB_MAX_AGENTS=4
+      - PYTHONOPTIMIZE=1
+    ports:
+      - "8088:8088"
+    networks:
+      - ai-orchestrator-network
+    volumes:
+      - shared_storage:/app/shared
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8088/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  # Nginx Reverse Proxy
+  nginx:
+    build:
+      context: ./nginx
+      dockerfile: Dockerfile
+    container_name: ai-orchestrator-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - backend
+      - frontend
+      - stable-diffusion
+      - animatediff
+      - story-ai
+      - character-chat
+      - voice-ai
+      - ai-collab
+    networks:
+      - ai-orchestrator-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+    volumes:
+      - ./nginx/logs:/var/log/nginx
+
+networks:
+  ai-orchestrator-network:
+    driver: bridge
+    name: ai-orchestrator-net
+
+volumes:
+  nginx_logs:
+  shared_storage:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/../shared
+  model_cache:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/../models
